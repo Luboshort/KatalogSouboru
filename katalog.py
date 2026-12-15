@@ -43,7 +43,7 @@ except Exception:
     _DnDBase = object
 
 APP_NAME = "Katalog souborů"
-APP_VERSION = "1.26"
+APP_VERSION = "1.27"
 APP_TITLE = f"{APP_NAME} {APP_VERSION}"
 EXT = ".katalog"
 ARCHIVE_DIR = "Katalog archive"
@@ -640,6 +640,316 @@ def write_error_report(catalog_path, failed_dirs, failed_items):
 
 
 # ---------------------------------------------------------------- aplikace
+class TreeWindow(tk.Toplevel):
+    """Samostatné okno s celým stromem katalogu. Rozbalená je jen větev s vybranou položkou,
+    další větve se načítají až při rozbalení. Pravé tlačítko nabízí stejné akce jako hlavní okno."""
+
+    def __init__(self, app, cat, target_iid):
+        super().__init__(app)
+        self.app, self.cat = app, cat
+        self.title(f"Strom – {os.path.basename(cat.path) if cat.path else APP_NAME}")
+        self.geometry("1000x720")
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self._q = queue.Queue()
+        self._pv_req = 0
+        self._pv_after = None
+        self._pv_photo = None
+        self._pv_dir = tempfile.mkdtemp(prefix="katalog-strom-")
+        if cat._names is None:
+            cat.prepare()
+        cat.children_index()
+        self._build()
+        self._fill_roots()
+        self._reveal(target_iid)
+        self.after(200, self._poll)
+
+    # ---------- vzhled: strom (+ náhled po mezerníku)
+    def _build(self):
+        self.split = ttk.PanedWindow(self, orient="horizontal")
+        self.split.pack(fill="both", expand=True, padx=10, pady=10)
+        tf = ttk.Frame(self.split)
+        self.split.add(tf, weight=3)
+        tf.rowconfigure(0, weight=1)
+        tf.columnconfigure(0, weight=1)
+        t = self.tree = ttk.Treeview(tf, columns=list(COLUMNS), show="tree headings", selectmode="extended",
+                                     displaycolumns=("mtime", "ctime", "size"))
+        t.heading("#0", text="Název", anchor="w")
+        t.column("#0", width=520, minwidth=150, stretch=True)
+        for col in ("mtime", "ctime", "size"):
+            title, width, _ = COLUMNS[col]
+            t.heading(col, text=title, anchor="w")
+            t.column(col, width=width, minwidth=70, stretch=False, anchor="e" if col == "size" else "w")
+        ys = ttk.Scrollbar(tf, orient="vertical", command=t.yview)
+        xs = ttk.Scrollbar(tf, orient="horizontal", command=t.xview)
+        t.configure(yscrollcommand=ys.set, xscrollcommand=xs.set)
+        t.grid(row=0, column=0, sticky="nsew")
+        ys.grid(row=0, column=1, sticky="ns")
+        xs.grid(row=1, column=0, sticky="ew")
+        bold = tkfont.nametofont("TkDefaultFont").copy()
+        bold.configure(weight="bold")
+        self._bold = bold
+        t.tag_configure("target", font=bold)
+
+        t.bind("<<TreeviewOpen>>", lambda e: self._load_children(t.focus()))
+        t.bind("<Double-1>", self._on_double)
+        t.bind("<Return>", lambda e: self.reveal())
+        t.bind("<space>", self.toggle_preview)
+        t.bind("<Shift-space>", lambda e: self.app._quicklook_path(self._path()))
+        t.bind("<Escape>", lambda e: self.hide_preview())
+        t.bind("<<TreeviewSelect>>", lambda e: self._preview_schedule())
+        t.bind("<Right>", self._on_right)
+        t.bind("<Left>", self._on_left)
+        for seq in ("<Button-2>", "<Button-3>", "<Control-Button-1>"):
+            t.bind(seq, self._context_menu)
+
+        self.menu = tk.Menu(self, tearoff=0)
+        self.menu.add_command(label="Zobrazit ve Finderu", command=self.reveal)
+        self.menu.add_command(label="Náhled v okně (mezerník)", command=self.toggle_preview)
+        self.menu.add_command(label="Velký náhled Quick Look (Shift + mezerník)",
+                              command=lambda: self.app._quicklook_path(self._path()))
+        self.menu.add_command(label="Otevřít", command=lambda: self.app._open_path(self._path()))
+        self.menu.add_command(label="Kopírovat cestu", command=lambda: self.app._copy_paths(self._paths()))
+        self.menu.add_separator()
+        self.menu.add_command(label="Zobrazit v novém okně strom",
+                              command=lambda: self._current() and self.app.open_tree_window(self._current(), self.cat))
+
+        self.pv = ttk.Frame(self.split, padding=(10, 0, 0, 0))
+        self.pv_visible = False
+        self.pv_img = ttk.Label(self.pv, anchor="center")
+        self.pv_img.pack(fill="both", expand=True)
+        self.pv_name = ttk.Label(self.pv, font=("TkDefaultFont", 13, "bold"), wraplength=320, justify="left")
+        self.pv_name.pack(anchor="w", pady=(8, 2))
+        self.pv_info = ttk.Label(self.pv, foreground="gray", wraplength=320, justify="left")
+        self.pv_info.pack(anchor="w")
+
+    # ---------- strom
+    def _row(self, i):
+        cat = self.cat
+        e = cat.entries[i]
+        text = ("📁  " if e[2] else "📄  ") + cat.name(i)
+        return text, (text, fmt_time(e[4]), fmt_time(e[5]), "" if e[2] else human_size(e[3]), cat.parent_path(i))
+
+    def _sorted(self, idxs):
+        cat = self.cat
+        key = lambda i: (cat._names[i], i)
+        return (sorted((i for i in idxs if cat.entries[i][2]), key=key)
+                + sorted((i for i in idxs if not cat.entries[i][2]), key=key))
+
+    def _key(self, iid):
+        if iid.startswith("r"):
+            return (int(iid[1:]), "")
+        e = self.cat.entries[int(iid)]
+        return (e[0], e[1])
+
+    def _fill_roots(self):
+        for ri, root in enumerate(self.cat.roots):
+            rid = f"r{ri}"
+            self.tree.insert("", "end", iid=rid, text="🗂  " + root)
+            self.tree.insert(rid, "end", iid="ph" + rid, text="…")
+
+    def _load_children(self, iid):
+        t, cat = self.tree, self.cat
+        if not iid or not t.exists("ph" + iid):
+            return
+        t.delete("ph" + iid)
+        cidx = cat.children_index()
+        for k in self._sorted(cidx.get(self._key(iid), [])):
+            text, vals = self._row(k)
+            kid = str(k)
+            t.insert(iid, "end", iid=kid, text=text, values=vals)
+            e = cat.entries[k]
+            if e[2] and cidx.get((e[0], e[1])):
+                t.insert(kid, "end", iid="ph" + kid, text="…")
+
+    def _reveal(self, target):
+        """Rozbalí jen větev vedoucí k položce, označí ji a posune na ni."""
+        t, cat = self.tree, self.cat
+        if target.startswith("r"):
+            chain, ri = [], int(target[1:])
+        else:
+            idx = cat.index_by_path()
+            i = int(target)
+            ri, chain = cat.entries[i][0], []
+            rel = cat.entries[i][1]
+            while "/" in rel:
+                rel = rel.rpartition("/")[0]
+                p = idx.get((ri, rel))
+                if p is None:
+                    break
+                chain.append(str(p))
+            chain.reverse()
+        node = f"r{ri}"
+        for nxt in [node] + chain:
+            self._load_children(nxt)
+            t.item(nxt, open=True)
+        if not t.exists(target):
+            target = node
+        t.item(target, tags=("target",))
+        t.selection_set(target)
+        t.focus(target)
+        t.focus_set()
+        self.after(50, lambda: t.see(target))
+
+    def _on_right(self, _e=None):
+        for iid in self.tree.selection():
+            if self.tree.get_children(iid):
+                self._load_children(iid)
+                self.tree.item(iid, open=True)
+        return "break"
+
+    def _on_left(self, _e=None):
+        t, sel = self.tree, self.tree.selection()
+        closed = False
+        for iid in sel:
+            if t.item(iid, "open") and t.get_children(iid):
+                t.item(iid, open=False)
+                closed = True
+        if not closed and len(sel) == 1 and t.parent(sel[0]):
+            p = t.parent(sel[0])
+            t.selection_set(p)
+            t.focus(p)
+            t.see(p)
+        return "break"
+
+    # ---------- vybrané položky a akce
+    def _current(self):
+        t = self.tree
+        f, sel = t.focus(), t.selection()
+        if f and t.exists(f) and not f.startswith("ph") and (not sel or f in sel):
+            return f
+        sel = [s for s in sel if not s.startswith("ph")]
+        return sel[0] if sel else None
+
+    def _iid_path(self, iid):
+        if not iid or iid.startswith("ph"):
+            return None
+        if iid.startswith("r"):
+            return self.cat.roots[int(iid[1:])]
+        return self.cat.full_path(int(iid))
+
+    def _path(self):
+        return self._iid_path(self._current())
+
+    def _paths(self):
+        return [p for p in (self._iid_path(i) for i in self.tree.selection()) if p]
+
+    def reveal(self):
+        self.app._reveal_paths(self._paths())
+
+    def _on_double(self, e):
+        if self.tree.identify_region(e.x, e.y) == "heading":
+            return
+        iid = self.tree.identify_row(e.y)
+        if iid and not iid.startswith("r") and self.cat.entries[int(iid)][2]:
+            return                                    # dvojklik na složku ji rozbalí (jako jinde ve stromu)
+        self.reveal()
+
+    def _context_menu(self, e):
+        iid = self.tree.identify_row(e.y)
+        if iid and not iid.startswith("ph"):
+            if iid not in self.tree.selection():
+                self.tree.selection_set(iid)
+                self.tree.focus(iid)
+            self.menu.tk_popup(e.x_root, e.y_root)
+
+    # ---------- náhled v okně (mezerník)
+    def toggle_preview(self, _e=None):
+        if self.pv_visible:
+            self.hide_preview()
+        else:
+            self.split.add(self.pv, weight=2)
+            self.pv_visible = True
+            self._preview_schedule(0)
+        self.tree.focus_set()
+        return "break"
+
+    def hide_preview(self):
+        if self.pv_visible:
+            self.split.forget(self.pv)
+            self.pv_visible = False
+        return "break"
+
+    def _preview_schedule(self, delay=120):
+        if not self.pv_visible:
+            return
+        if self._pv_after:
+            self.after_cancel(self._pv_after)
+        self._pv_after = self.after(delay, self._preview_update)
+
+    def _preview_update(self):
+        self._pv_after = None
+        iid = self._current()
+        self._pv_req += 1
+        req = self._pv_req
+        self._pv_photo = None
+        self.pv_img.configure(image="", text="")
+        if not iid or iid.startswith("r"):
+            self.pv_name.configure(text="")
+            self.pv_info.configure(text="")
+            return
+        i = int(iid)
+        e, p = self.cat.entries[i], self.cat.full_path(i)
+        self.pv_name.configure(text=("📁  " if e[2] else "📄  ") + self.cat.name(i))
+        lines = [] if e[2] else [f"Velikost: {human_size(e[3])}"]
+        lines += [f"Upraveno: {fmt_time(e[4])}", f"Vytvořeno: {fmt_time(e[5])}", f"Cesta: {os.path.dirname(p)}"]
+        self.pv_info.configure(text="\n".join(lines))
+        if not os.path.exists(p):
+            self.pv_img.configure(text="Položka teď není dostupná\n(odpojený disk nebo přesunutý soubor)")
+            return
+        self.update_idletasks()
+        size = max(200, min(1200, self.pv.winfo_width() - 20, self.pv.winfo_height() - 120))
+        self.pv_img.configure(text="Načítám náhled…")
+        out = os.path.join(self._pv_dir, str(req))
+
+        def worker():
+            png = None
+            try:
+                os.makedirs(out, exist_ok=True)
+                subprocess.run(["qlmanage", "-t", "-s", str(size), "-o", out, p],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+                pngs = [f for f in os.listdir(out) if f.endswith(".png")]
+                png = os.path.join(out, pngs[0]) if pngs else None
+            except Exception:
+                png = None
+            self._q.put((req, png))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _poll(self):
+        try:
+            while True:
+                req, png = self._q.get_nowait()
+                self._preview_show(req, png)
+        except queue.Empty:
+            pass
+        except Exception:
+            log_error("Náhled ve stromu:\n" + traceback.format_exc())
+        if self.winfo_exists():
+            self.after(150, self._poll)
+
+    def _preview_show(self, req, png):
+        if req != self._pv_req or not self.pv_visible:
+            return
+        if not png:
+            self.pv_img.configure(image="", text="Náhled pro tento typ souboru není k dispozici")
+            return
+        try:
+            img = tk.PhotoImage(file=png)
+            maxw = max(100, self.pv.winfo_width() - 20)
+            maxh = max(100, self.pv.winfo_height() - 120)
+            f = max(1, -(-img.width() // maxw), -(-img.height() // maxh))
+            if f > 1:
+                img = img.subsample(f, f)
+            self._pv_photo = img
+            self.pv_img.configure(image=img, text="")
+        except tk.TclError:
+            self.pv_img.configure(image="", text="Náhled nelze zobrazit")
+
+    def close(self):
+        shutil.rmtree(self._pv_dir, ignore_errors=True)
+        self.destroy()
+
+
 class App(tk.Tk, _DnDBase):
     def __init__(self, open_path=None):
         tk.Tk.__init__(self)
@@ -1039,6 +1349,8 @@ class App(tk.Tk, _DnDBase):
         self.menu.add_command(label="Velký náhled Quick Look (Shift + mezerník)", command=self.big_quicklook)
         self.menu.add_command(label="Otevřít", command=self.open_selected)
         self.menu.add_command(label="Kopírovat cestu", command=self.copy_path)
+        self.menu.add_separator()
+        self.menu.add_command(label="Zobrazit v novém okně strom", command=self.open_tree_window)
 
         bottom = ttk.Frame(t)
         bottom.pack(fill="x", pady=(6, 0))
@@ -1949,7 +2261,9 @@ class App(tk.Tk, _DnDBase):
         self._ql = None
 
     def big_quicklook(self, _e=None):
-        p = self._selected_path()
+        return self._quicklook_path(self._selected_path())
+
+    def _quicklook_path(self, p):
         self._ql_close()
         if not p:
             return "break"
@@ -1969,7 +2283,9 @@ class App(tk.Tk, _DnDBase):
         self.reveal_selected()
 
     def reveal_selected(self):
-        paths = self._selected_paths()
+        self._reveal_paths(self._selected_paths())
+
+    def _reveal_paths(self, paths):
         if not paths:
             return
         exist = [p for p in paths if os.path.exists(p)]
@@ -1982,18 +2298,37 @@ class App(tk.Tk, _DnDBase):
         subprocess.run(["open", "-R"] + exist)
 
     def open_selected(self):
-        p = self._selected_path()
+        self._open_path(self._selected_path())
+
+    def _open_path(self, p):
         if p and os.path.exists(p):
             subprocess.run(["open", p])
         elif p:
             messagebox.showwarning(APP_NAME, f"Položka teď na disku není:\n{p}")
 
     def copy_path(self):
-        paths = self._selected_paths()
+        self._copy_paths(self._selected_paths())
+
+    def _copy_paths(self, paths):
         if paths:
             self.clipboard_clear()
             self.clipboard_append("\n".join(paths))
             self.status.set(f"Zkopírováno cest: {len(paths)}" if len(paths) > 1 else f"Cesta zkopírována: {paths[0]}")
+
+    def open_tree_window(self, iid=None, catalog=None):
+        """Nové okno s celým stromem katalogu, rozbalená jen větev s danou položkou."""
+        cat = catalog or self.catalog
+        if not cat:
+            return
+        if iid is None:
+            iid = self._current_iid()
+            if iid is None:
+                return
+        try:
+            TreeWindow(self, cat, iid)
+        except Exception:
+            log_error("Okno se stromem:\n" + traceback.format_exc())
+            messagebox.showerror(APP_NAME, f"Okno se stromem nejde otevřít – podrobnosti v {LOG_FILE}")
 
     def context_menu(self, e):
         iid = self.tree.identify_row(e.y)
@@ -2047,6 +2382,14 @@ class App(tk.Tk, _DnDBase):
 
     def _close_window(self, *_):
         """Na Macu okno jen schová – aplikace dál běží (skenování, ranní aktualizace). Konec = Cmd+Q."""
+        try:
+            top = self.focus_get()
+            top = top.winfo_toplevel() if top else None
+        except (tk.TclError, KeyError):
+            top = None
+        if isinstance(top, TreeWindow):
+            top.close()
+            return
         if not self._is_mac:
             self._quit()
             return

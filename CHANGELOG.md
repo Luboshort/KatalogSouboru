@@ -1,5 +1,9 @@
 # Historie verzí
 
+## 1.27
+- V nabídce pravého tlačítka nová volba „Zobrazit v novém okně strom“: otevře samostatné okno s celým stromem katalogu. Rozbalená je jen větev k vybrané položce, ta je označená tučně. Další větve jde procházet, rozbalovat a zavírat.
+- V okně se stromem nabízí pravé tlačítko stejné akce jako hlavní okno (Finder, náhled, Quick Look, Otevřít, Kopírovat cestu, další okno se stromem). Mezerník, Shift+mezerník, šipky a dvojklik fungují stejně. ⌘W zavře jen toto okno.
+
 ## 1.26
 - Kliknutí na ikonu v Docku už po zavření okna neotevírá okno. Okno se znovu otevře jen v menu Soubor › Nové okno (⌘N).
 
